@@ -72,61 +72,95 @@ SEARCH_TOOL = types.Tool(google_search=types.GoogleSearch())
 
 
 # ==================================================================
-# BỘ NHỚ: dùng Redis nếu có REDIS_URL, không thì dùng RAM tạm.
-# Lưu theo từng chat_id: history (hội thoại) + profile (ghi nhớ lâu dài).
+# BỘ NHỚ: dùng Redis (Upstash) để nhớ lâu dài nếu có REDIS_URL.
+# LUÔN có bộ nhớ RAM dự phòng: nếu Redis hỏng/mất kết nối thì bot tự
+# chuyển sang RAM và vẫn trò chuyện bình thường (không bao giờ đứng im).
 # ==================================================================
+_ram_history: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
+_ram_profile: dict[int, str] = {}
+
 if REDIS_URL:
     import redis.asyncio as aioredis
 
-    rdb = aioredis.from_url(REDIS_URL, decode_responses=True)
-    logger.info("Bộ nhớ dài hạn: Redis (Upstash) — nhớ vĩnh viễn ✅")
+    # Giới hạn thời gian chờ để Redis chết KHÔNG làm bot treo lâu.
+    rdb = aioredis.from_url(
+        REDIS_URL,
+        decode_responses=True,
+        socket_connect_timeout=5,
+        socket_timeout=5,
+    )
+    logger.info("Bộ nhớ dài hạn: Redis (Upstash) — có dự phòng RAM nếu lỗi ✅")
 else:
     rdb = None
-    _ram_history: dict[int, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY))
-    _ram_profile: dict[int, str] = {}
     logger.info("Bộ nhớ dài hạn: RAM tạm (chưa cắm Redis) — sẽ quên khi khởi động lại ⚠️")
+
+# Chỉ cảnh báo Redis hỏng 1 lần cho đỡ ngập log.
+_redis_warned = False
+
+
+def _redis_failed(exc: Exception) -> None:
+    global _redis_warned
+    if not _redis_warned:
+        logger.warning("Redis không dùng được -> tạm chuyển sang bộ nhớ RAM. Lỗi: %s", exc)
+        _redis_warned = True
 
 
 async def mem_get_history(chat_id: int) -> list[dict]:
     if rdb:
-        raw = await rdb.get(f"history:{chat_id}")
-        return json.loads(raw) if raw else []
+        try:
+            raw = await rdb.get(f"history:{chat_id}")
+            return json.loads(raw) if raw else []
+        except Exception as exc:  # noqa: BLE001 - Redis hỏng -> dùng RAM, không để bot sập
+            _redis_failed(exc)
     return list(_ram_history[chat_id])
 
 
 async def mem_save_history(chat_id: int, items: list[dict]) -> None:
     items = items[-MAX_HISTORY:]
+    _ram_history[chat_id] = deque(items, maxlen=MAX_HISTORY)  # luôn giữ bản RAM dự phòng
     if rdb:
-        await rdb.set(f"history:{chat_id}", json.dumps(items, ensure_ascii=False))
-    else:
-        _ram_history[chat_id] = deque(items, maxlen=MAX_HISTORY)
+        try:
+            await rdb.set(f"history:{chat_id}", json.dumps(items, ensure_ascii=False))
+        except Exception as exc:  # noqa: BLE001
+            _redis_failed(exc)
 
 
 async def mem_get_profile(chat_id: int) -> str:
     if rdb:
-        return await rdb.get(f"profile:{chat_id}") or ""
+        try:
+            val = await rdb.get(f"profile:{chat_id}")
+            if val is not None:
+                return val
+        except Exception as exc:  # noqa: BLE001
+            _redis_failed(exc)
     return _ram_profile.get(chat_id, "")
 
 
 async def mem_save_profile(chat_id: int, profile: str) -> None:
+    _ram_profile[chat_id] = profile  # luôn giữ bản RAM dự phòng
     if rdb:
-        await rdb.set(f"profile:{chat_id}", profile)
-    else:
-        _ram_profile[chat_id] = profile
+        try:
+            await rdb.set(f"profile:{chat_id}", profile)
+        except Exception as exc:  # noqa: BLE001
+            _redis_failed(exc)
 
 
 async def mem_clear_history(chat_id: int) -> None:
+    _ram_history.pop(chat_id, None)
     if rdb:
-        await rdb.delete(f"history:{chat_id}")
-    else:
-        _ram_history.pop(chat_id, None)
+        try:
+            await rdb.delete(f"history:{chat_id}")
+        except Exception as exc:  # noqa: BLE001
+            _redis_failed(exc)
 
 
 async def mem_clear_profile(chat_id: int) -> None:
+    _ram_profile.pop(chat_id, None)
     if rdb:
-        await rdb.delete(f"profile:{chat_id}")
-    else:
-        _ram_profile.pop(chat_id, None)
+        try:
+            await rdb.delete(f"profile:{chat_id}")
+        except Exception as exc:  # noqa: BLE001
+            _redis_failed(exc)
 
 
 def to_contents(items: list[dict]) -> list[types.Content]:
